@@ -1,0 +1,215 @@
+
+## 1. Load data
+load("path/to/analysis_data.RData")
+
+
+## 2. Split training and validation sets
+set.seed(1234)
+
+val_index <- sample(
+  seq_len(nrow(analysis_data)),
+  size = round(nrow(analysis_data) * 0.30)
+)
+
+train_data <- analysis_data[-val_index, ]
+validation_data <- analysis_data[val_index, ]
+
+## Optional: inspect data structure without printing actual values
+cat("Training set: ", nrow(train_data), "rows;", ncol(train_data), "cols\n")
+cat("Validation set: ", nrow(validation_data), "rows;", ncol(validation_data), "cols\n")
+
+## 3. Variable selection with LASSO
+suppressPackageStartupMessages(library(glmnet))
+
+candidate_vars <- c(
+  "outcome",
+  "predictor_01", "predictor_02", "predictor_03", "predictor_04",
+  "predictor_05", "predictor_06", "predictor_07", "predictor_08",
+  "predictor_09", "predictor_10", "predictor_11", "predictor_12",
+  "predictor_13", "predictor_14", "predictor_15", "predictor_16",
+  "predictor_17", "predictor_18", "predictor_19", "predictor_20"
+)
+
+lasso_data <- train_data[complete.cases(train_data[, candidate_vars]), ]
+
+# Outcome and model matrix
+y <- lasso_data$outcome
+x <- model.matrix(
+  ~ predictor_01 + predictor_02 + predictor_03 + predictor_04 +
+    predictor_05 + predictor_06 + predictor_07 + predictor_08 +
+    predictor_09 + predictor_10 + predictor_11 + predictor_12 +
+    predictor_13 + predictor_14 + predictor_15 + predictor_16 +
+    predictor_17 + predictor_18 + predictor_19 + predictor_20,
+  data = lasso_data
+)[, -1]
+
+set.seed(1234)
+cv_fit <- cv.glmnet(
+  x = x,
+  y = y,
+  family = "binomial",
+  alpha = 1,
+  nlambda = 100,
+  nfolds = 10
+)
+
+lambda_best <- cv_fit$lambda.1se
+cat("Selected lambda:", lambda_best, "\n")
+
+# Extract non-zero coefficients
+coef_tbl <- as.data.frame(as.matrix(coef(cv_fit, s = lambda_best)))
+names(coef_tbl) <- "Coefficient"
+coef_tbl$variable <- rownames(coef_tbl)
+
+selected_vars <- coef_tbl$variable[
+  coef_tbl$Coefficient != 0 & coef_tbl$variable != "(Intercept)"
+]
+
+cat("Selected predictors:\n")
+print(selected_vars)
+
+# Plot CV curve and coefficient path
+plot(cv_fit)
+plot(cv_fit$glmnet.fit, xvar = "lambda", label = TRUE)
+abline(v = log(lambda_best), lty = 2)
+
+## 4. Multivariable logistic regression model
+
+final_formula <- outcome ~ predictor_A + predictor_B + predictor_C +
+  predictor_D + predictor_E + predictor_F + predictor_G
+
+train_model <- glm(
+  formula = final_formula,
+  family = binomial(),
+  data = train_data
+)
+
+summary(train_model)
+
+## 5. Nomogram construction
+suppressPackageStartupMessages(library(rms))
+
+options(datadist = NULL)
+ddist <- datadist(train_data)
+options(datadist = "ddist")
+
+nomogram_model <- lrm(
+  formula = final_formula,
+  data = train_data,
+  x = TRUE,
+  y = TRUE
+)
+
+nomogram_model
+
+nom <- nomogram(
+  nomogram_model,
+  fun = function(x) 1 / (1 + exp(-x)),
+  funlabel = "Predicted Risk",
+  conf.int = FALSE,
+  abbrev = FALSE,
+  minlength = 1,
+  lp = TRUE
+)
+
+plot(
+  nom,
+  points.label = "Points",
+  total.points.label = "Total Points",
+  cex = 1,
+  cex.axis = 1,
+  cex.lab = 1
+)
+
+## 6. ROC curve and AUC evaluation
+suppressPackageStartupMessages(library(pROC))
+suppressPackageStartupMessages(library(ggplot2))
+
+# Fit model on training data
+fit <- glm(
+  formula = final_formula,
+  data = train_data,
+  family = binomial()
+)
+
+# Training predictions
+pred_train <- predict(fit, newdata = train_data, type = "link")
+train_data$pred_score <- pred_train
+
+roc_train <- roc(train_data$outcome, train_data$pred_score, levels = c(0, 1))
+auc_train <- auc(roc_train)
+ci_train <- tryCatch(
+  ci(roc_train),
+  error = function(e) NA
+)
+
+# Validation predictions
+pred_val <- predict(fit, newdata = validation_data, type = "link")
+validation_data$pred_score <- pred_val
+
+roc_val <- roc(validation_data$outcome, validation_data$pred_score, levels = c(0, 1))
+auc_val <- auc(roc_val)
+ci_val <- tryCatch(
+  ci(roc_val),
+  error = function(e) NA
+)
+
+# Print AUC summary
+auc_results <- data.frame(
+  Dataset = c("Training", "Validation"),
+  AUC = c(as.numeric(auc_train), as.numeric(auc_val)),
+  stringsAsFactors = FALSE
+)
+
+print(auc_results)
+
+# Combined ROC plot
+roc_list <- list(
+  Training = roc_train,
+  Validation = roc_val
+)
+
+p_combined <- ggroc(roc_list, legacy.axes = TRUE, size = 0.7) +
+  geom_abline(slope = 1, intercept = 0, color = "grey") +
+  coord_fixed() +
+  labs(
+    x = "False positive rate (1 - specificity)",
+    y = "True positive rate (sensitivity)"
+  ) +
+  theme_bw() +
+  theme(legend.title = element_blank())
+
+print(p_combined)
+
+
+## 7. Calibration assessment
+fit_cal <- glm(
+  formula = final_formula,
+  data = train_data,
+  family = binomial()
+)
+
+# Training set calibration
+pred_logit_train <- predict(fit_cal, newdata = train_data)
+pred_prob_train <- 1 / (1 + exp(-pred_logit_train))
+
+val.prob(
+  p = pred_prob_train,
+  y = train_data$outcome,
+  lim = c(0, 1),
+  statloc = c(0, 0.99),
+  cex = 0.8
+)
+
+# Validation set calibration
+pred_logit_val <- predict(fit_cal, newdata = validation_data)
+pred_prob_val <- 1 / (1 + exp(-pred_logit_val))
+
+val.prob(
+  p = pred_prob_val,
+  y = validation_data$outcome,
+  lim = c(0, 1),
+  statloc = c(0, 0.99),
+  cex = 0.8
+)
+
